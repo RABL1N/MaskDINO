@@ -75,6 +75,7 @@ class WandbWriter(EventWriter):
 # MaskDINO
 from maskdino import (
     COCOInstanceNewBaselineDatasetMapper,
+    COCOInstanceHVFlipDatasetMapper,
     COCOPanopticNewBaselineDatasetMapper,
     InstanceSegEvaluator,
     MaskFormerSemanticDatasetMapper,
@@ -244,6 +245,10 @@ class Trainer(DefaultTrainer):
         # coco instance segmentation lsj new baseline
         if cfg.INPUT.DATASET_MAPPER_NAME == "coco_instance_lsj":
             mapper = COCOInstanceNewBaselineDatasetMapper(cfg, True)
+            return build_detection_train_loader(cfg, mapper=mapper)
+        # rerun-matched: H+V flips, no rotation (matched to DINO)
+        elif cfg.INPUT.DATASET_MAPPER_NAME == "coco_instance_hvflip":
+            mapper = COCOInstanceHVFlipDatasetMapper(cfg, True)
             return build_detection_train_loader(cfg, mapper=mapper)
         # coco instance segmentation lsj new baseline
         elif cfg.INPUT.DATASET_MAPPER_NAME == "coco_instance_detr":
