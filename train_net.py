@@ -145,6 +145,27 @@ class Trainer(DefaultTrainer):
         )
         # TODO: release GPU cluster submit scripts based on submitit for multi-node training
 
+    def build_hooks(self):
+        """Standard DefaultTrainer hooks + a BestCheckpointer that mirrors DINO's
+        auto-save-best behaviour: it saves `model_best.pth` whenever the COCO box AP
+        (`bbox/AP`, mode max) improves at an eval step. The periodic checkpointer
+        (SOLVER.CHECKPOINT_PERIOD) is left in place as a safety net.
+
+        Inserted at index -1 so it runs AFTER EvalHook (which writes `bbox/AP` into
+        the event storage) but before the final PeriodicWriter.
+        """
+        hooks_list = super().build_hooks()
+        if comm.is_main_process():
+            best_ckpt = hooks.BestCheckpointer(
+                self.cfg.TEST.EVAL_PERIOD,
+                self.checkpointer,
+                "bbox/AP",
+                mode="max",
+                file_prefix="model_best",
+            )
+            hooks_list.insert(-1, best_ckpt)
+        return hooks_list
+
     def build_writers(self):
         writers = super().build_writers()
         if comm.is_main_process():
