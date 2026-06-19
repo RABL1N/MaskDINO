@@ -1,0 +1,89 @@
+# Mask DINO R50 — "rerun-matched" controlled-comparison config.
+#
+# This is a COPY of maskdino_R50_finetune_fungi.yaml with six changes that bring
+# the Mask DINO training recipe closer to the fixed DINO reference. Do NOT edit
+# the original config; this file is the only config for the rerun.
+#
+# Baseline this is derived from:
+#   runs/maskdino_r50_75img_lr1e6_rot  (commit 207c3df), dataset fungi_31_05_26,
+#   75 train / 19 val.
+#
+# Full run (launch yourself):
+#   python train_net.py --num-gpus 1 \
+#     --config-file configs/fungi/maskdino_R50_finetune_fungi_matched.yaml \
+#     MODEL.WEIGHTS checkpoints/maskdino_r50_50ep_300q_hid1024_3sd1_instance_maskenhanced_mask46.1ap_box51.5ap.pth
+#
+# Changes vs. the canonical fungi config (see README_rerun_matched.md for the full table):
+#   1. NUM_OBJECT_QUERIES 300 -> 900  + TEST.DETECTIONS_PER_IMAGE 300 -> 500
+#   2. Augmentation: H+V flips, NO rotation  (DATASET_MAPPER_NAME below; code in mapper)
+#   3. SEED -1 -> 42
+#   4. INITIALIZE_BOX_TYPE "no" -> "bitmask"  (re-enable mask-enhanced box init; HIGH RISK)
+#   5. Best-checkpoint hook on bbox/AP  (code in train_net.py) + EVAL_PERIOD 375 -> 150
+#   6. SOLVER.WEIGHT_DECAY 0.05 -> 1e-4
+# Left UNCHANGED on purpose (out of scope): DEC_LAYERS 9 (DINO 6), CLASS_WEIGHT 4.0 (DINO 1.0).
+
+_BASE_: ../coco/instance-segmentation/maskdino_R50_bs16_50ep_3s.yaml
+
+# CHANGE 3: fixed seed (was -1 / unseeded) to match DINO's seed=42.
+SEED: 42
+
+MODEL:
+  SEM_SEG_HEAD:
+    NUM_CLASSES: 1  # single class: fungus
+  MaskDINO:
+    # CHANGE 1: object queries 300 -> 900 to match DINO's num_queries=900.
+    NUM_OBJECT_QUERIES: 900
+    # ---- FALLBACK if 900 + AMP does not fit 40 GB: comment the line above and
+    #      uncomment the line below (queries 500 / cap 500). ----
+    # NUM_OBJECT_QUERIES: 500
+    #
+    # CHANGE 4: re-enable mask-enhanced box initialization (was "no" on this data).
+    # HIGH RISK: pre-sigmoid encoder masks previously saturated box regression on
+    # fungi (full-image-height anchors). The memory probe MUST confirm box AP climbs.
+    INITIALIZE_BOX_TYPE: "bitmask"
+    # ---- FALLBACK if box AP flatlines / saturates: set back to "no". ----
+    # INITIALIZE_BOX_TYPE: "no"
+
+DATASETS:
+  TRAIN: ("fungi_train",)
+  TEST: ("fungi_val",)
+
+INPUT:
+  IMAGE_SIZE: 1024
+  MASK_FORMAT: "bitmask"  # our annotations use RLE, not polygons
+  # CHANGE 2: matched augmentation pipeline (horizontal + vertical flips, NO ±180
+  # rotation, shortest-edge-1024 resize). Implemented as a dedicated mapper so the
+  # canonical "coco_instance_lsj" mapper is left untouched. See
+  # maskdino/data/dataset_mappers/coco_instance_hvflip_dataset_mapper.py
+  DATASET_MAPPER_NAME: "coco_instance_hvflip"
+
+SOLVER:
+  IMS_PER_BATCH: 4
+  BASE_LR: 0.000001         # 1e-6
+  MAX_ITER: 18750           # ~1000 epochs (75 imgs / batch 4 = 18.75 iter/epoch)
+  STEPS: ()                 # no LR decay (matches DINO: lr_drop > num_epochs)
+  WARMUP_ITERS: 100         # WARMUP_FACTOR inherited = 1.0 -> effectively no ramp
+  BACKBONE_MULTIPLIER: 0.1  # backbone at 1e-7
+  CLIP_GRADIENTS:
+    CLIP_VALUE: 0.1
+  # CHANGE 6: weight decay 0.05 -> 1e-4 to match DINO. Only the scalar changes;
+  # WEIGHT_DECAY_NORM (0.0), WEIGHT_DECAY_EMBED (0.0) and bias exclusions are left
+  # exactly as inherited (handled per-parameter in train_net.build_optimizer).
+  WEIGHT_DECAY: 0.0001
+  # Safety periodic checkpoint kept alongside the BestCheckpointer (model_best.pth).
+  CHECKPOINT_PERIOD: 750
+
+TEST:
+  # CHANGE 5: eval every 150 iters (~8 epochs) so the BestCheckpointer (added in
+  # train_net.py, selects on bbox/AP, mode max) has frequent-enough eval points.
+  # Deliberately NOT per-epoch (~18.75 iters) — that would waste wall-clock.
+  EVAL_PERIOD: 150
+  # CHANGE 1 (cont.): max detections per image 300 -> 500 to match DINO's budget.
+  # No-op unless NUM_OBJECT_QUERIES also rises (each query -> at most one detection),
+  # which is why both are changed together.
+  DETECTIONS_PER_IMAGE: 500
+
+OUTPUT_DIR: runs/maskdino_r50_75img_lr1e6_matched
+
+DATALOADER:
+  NUM_WORKERS: 4
