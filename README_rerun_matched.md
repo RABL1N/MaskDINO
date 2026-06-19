@@ -47,11 +47,22 @@ checkpoint writes; BestCheckpointer is registered. A host-RSS watchdog
 
 **(b) Cluster memory probe (full res; the gate before the full run):**
 ```bash
-bsub < scripts/submit_fungi_r50_memprobe.sh   # 100 iters, 1024 px, batch 4, 900 q, 1 eval
+bsub < scripts/submit_fungi_r50_memprobe.sh   # 2000 iters, 1024 px, batch 4, 900 q, eval every 500
 ```
-Reports peak VRAM (`torch.cuda.max_memory_allocated`) and whether `bbox/AP` is
-climbing (box-init not saturating). Run on a **40 GB** card to test the real
-constraint — a pass on 80 GB does not prove a 40 GB fit.
+Reports peak VRAM (`torch.cuda.max_memory_allocated`) and the **box-init verdict**.
+Per-iter losses + VRAM are written to `<OUTPUT_DIR>/probe_trace.csv`, `fsync`'d every
+step, so the answer **survives an OOM-at-eval crash** (the script catches the crash,
+prints the verdict from the CSV, then re-raises). Run on a **40 GB** card — a pass on
+80 GB does not prove a 40 GB fit.
+
+> **Read box-init from `loss_bbox`, not AP.** At these iteration counts box AP is near
+> zero even in a healthy run (the baseline was only 1.26 at iter 374), so the AP points
+> can't distinguish "cold start" from "saturated". The reliable early signal is the
+> **`loss_bbox` trend**: the baseline fell ~2.99 → ~1.6 over its first ~100 iters.
+> Descending = box init learning; flat/high = bitmask saturation → use the `"no"`
+> fallback. 2000 iters is chosen so the trend is unambiguous and to give the
+> unfrozen encoder time to adapt (the mechanism that could rescue bitmask) — a short
+> 100-iter probe could read as saturated before that adaptation happens.
 
 ## Launch the full run (only after the probe passes)
 ```bash
@@ -62,21 +73,41 @@ python train_net.py --num-gpus 1 \
 ```
 
 ## Fallback one-liners (in the matched config)
-- **900 queries don't fit 40 GB** → in the config, comment `NUM_OBJECT_QUERIES: 900`,
-  uncomment `NUM_OBJECT_QUERIES: 500` (cap already 500).
-- **Box AP flatlines / saturates** → set `INITIALIZE_BOX_TYPE: "no"`.
+- **900 queries don't fit 40 GB** → comment `NUM_OBJECT_QUERIES: 900`, uncomment
+  `NUM_OBJECT_QUERIES: 500` (cap already 500). Use **500, not 400**: 500 equals DINO's
+  `num_select=500` (its real detection-output budget) and leaves headroom for the
+  densest plate (~350 detections); 400 saves almost no memory and cuts that close.
+- **`loss_bbox` flat/high (box init saturating)** → set `INITIALIZE_BOX_TYPE: "no"`.
 - **AMP** stays ON regardless (do not switch to fp32 on 40 GB).
 
+## Checkpointing (vs DINO)
+- **Best checkpoint:** `BestCheckpointer` saves `model_best.pth` on each `bbox/AP`
+  improvement — a single file, **overwritten** (old best replaced), mirroring DINO's
+  single `checkpoint_best_regular.pth`. Same selection metric (box AP).
+- **Periodic:** `CHECKPOINT_PERIOD: 750` → same cadence as DINO (~25 over the full run).
+  But the periodic checkpointer is **capped to the last 5** (`build_hooks`,
+  `max_to_keep=5`) so disk stays ~2.6 GB + `model_best` + `model_final` (~3.7 GB total),
+  vs DINO keeping all ~25 (~14 GB). Safer than DINO; only the intermediate safety
+  copies are dropped, never the best/final used for results.
+- **Probe** writes no periodic checkpoints (`CHECKPOINT_PERIOD` set huge), only
+  `model_best`/`model_final` — negligible disk.
+
 ## Risk note
-- **Memory-raising changes:** (1) queries 300→900 and (4) mask-enhanced box init.
-  AMP stays on to offset. Best guess: 900 q + AMP at 1024 px / batch 4 *probably*
-  fits 40 GB (the 300-q baseline fit 80 GB comfortably; queries are a small part of
-  total vs the encoder's spatial tokens), but it is close enough that the probe is
-  mandatory — do not skip to the full run.
-- **Box init (change 4) is the highest-risk change**: it was disabled originally
-  because pre-sigmoid encoder masks saturated box regression on this data. The probe
-  must confirm `bbox/AP` climbs rather than flatlining; if it stalls, use the "no"
-  fallback.
-- **Local OOM cause (resolved):** the earlier crash was the end-of-training *eval*
-  (val images resize to ~800–1333 px, not 256), not training. Local mode now runs
-  no eval; eval is exercised only by the cluster probe.
+- **Memory:** the 300-q baseline logged a **26.1 GB** peak (1024 px, batch 4, AMP) on
+  the A100. The matched run's memory-relevant change is queries 300→900; estimate
+  **~31–38 GB** — probably fits 40 GB but with thin margin, so the probe is mandatory.
+  The riskier moment is the **eval step** (full-res, 900 q × 500 dets, unbatched), not
+  the train steps — if anything OOMs it'll be the first eval. The 500-q fallback lands
+  ~28–31 GB.
+- **Box init (change 4) is the highest-risk change.** It was disabled originally after a
+  documented box-AP failure attributed to bitmask anchor saturation (commit `c2f0cdb`) —
+  **but** that was confounded with a *fully frozen backbone* (`BACKBONE_MULTIPLIER 0.0`)
+  and was never retested after the backbone was unfrozen. The current full-fine-tune
+  setup is exactly the untested case, and a fine-tuning encoder could plausibly produce
+  tighter masks → less saturation. So this could now work. **Judge it from the
+  `loss_bbox` trend in `probe_trace.csv`, not from AP** (too cold at these iters): the
+  CSV is crash-safe, so even an OOM-at-eval still yields the verdict. If `loss_bbox`
+  stays flat/high, use `INITIALIZE_BOX_TYPE: "no"`.
+- **Local OOM cause (resolved):** the earlier 33 GB crash was the end-of-training *eval*
+  (val images resize to ~800–1333 px, not 256), not training. Local mode now runs no
+  eval; eval is exercised only by the cluster probe.

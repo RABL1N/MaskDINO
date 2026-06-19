@@ -95,6 +95,69 @@ def start_rss_watchdog(cap_gb):
     print(f"[watchdog] active: will abort if host RSS exceeds {cap_gb:.1f} GB")
 
 
+class CrashSafeLossLogger(d2hooks.HookBase):
+    """Append per-iter losses + peak VRAM to a CSV, flushed AND fsync'd every step, so
+    the box-init answer (does loss_bbox descend?) survives even a hard crash / OOM kill.
+    """
+    KEYS = ["total_loss", "loss_bbox", "loss_giou", "loss_ce", "loss_mask", "loss_dice"]
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "w", buffering=1)  # line-buffered
+        self.f.write("iter," + ",".join(self.KEYS) + ",lr,max_mem_gb\n")
+        self.f.flush()
+
+    def after_step(self):
+        st = self.trainer.storage
+        latest = st.latest()
+        vals = []
+        for k in self.KEYS:
+            v = latest.get(k, (None,))[0]
+            vals.append(f"{v:.4f}" if isinstance(v, (int, float)) else "")
+        lr = latest.get("lr", (None,))[0]
+        memg = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else float("nan")
+        self.f.write(f"{st.iter}," + ",".join(vals) + f",{lr if lr is not None else ''},{memg:.2f}\n")
+        self.f.flush()
+        try:
+            os.fsync(self.f.fileno())  # guarantee it hits disk before a possible OOM kill
+        except OSError:
+            pass
+
+    def after_train(self):
+        try:
+            self.f.close()
+        except Exception:
+            pass
+
+
+def summarize_box_init(csv_path):
+    """Read the crash-safe trace and give the box-init verdict from the loss_bbox trend."""
+    import csv as _csv
+    try:
+        rows = list(_csv.DictReader(open(csv_path)))
+    except Exception as e:
+        print("  (no trace CSV to summarize)", e)
+        return
+    lb = [(int(r["iter"]), float(r["loss_bbox"])) for r in rows if r.get("loss_bbox")]
+    peakmem = max((float(r["max_mem_gb"]) for r in rows if r.get("max_mem_gb")), default=float("nan"))
+    if len(lb) < 5:
+        print(f"  (only {len(lb)} iters logged — too few for a box-init verdict; peak VRAM {peakmem:.2f} GB)")
+        return
+    n = max(5, min(20, len(lb) // 4))
+    first = sum(v for _, v in lb[:n]) / n
+    last = sum(v for _, v in lb[-n:]) / n
+    print(f"\n[BOX-INIT] loss_bbox: first~{first:.2f} -> last~{last:.2f} over {lb[-1][0]} iters "
+          f"(peak VRAM {peakmem:.2f} GB)  | trace: {csv_path}")
+    if last < first * 0.8:
+        print("  VERDICT: loss_bbox DESCENDING -> mask-enhanced box init IS learning (not saturating).")
+    elif last > first * 0.95:
+        print("  VERDICT: loss_bbox FLAT/HIGH -> possible bitmask saturation. Run longer, or use the "
+              "INITIALIZE_BOX_TYPE='no' fallback.")
+    else:
+        print("  VERDICT: loss_bbox moving slowly — inconclusive; inspect the CSV or run more iters.")
+    print("  (reference: the baseline healthy run fell loss_bbox ~2.99 -> ~1.6 over its first ~100 iters)")
+
+
 def build_cfg(config_file, overrides):
     cfg = get_cfg()
     add_deeplab_config(cfg)      # poly lr schedule (matches train_net.setup)
@@ -191,7 +254,9 @@ def run_local(cfg, iters, build_only):
 
 def run_probe(cfg, iters):
     """Full-res cluster memory probe. Runs the REAL training path (with eval at
-    EVAL_PERIOD) for `iters` iters, then reports peak VRAM and the bbox/AP trajectory.
+    EVAL_PERIOD) for `iters` iters, logging per-iter losses + VRAM to a crash-safe CSV
+    so the box-init verdict survives even an OOM at eval. Reports peak VRAM, the
+    loss_bbox trend (the early box-init signal), and the bbox/AP trajectory.
     Intended for the cluster via submit_fungi_r50_memprobe.sh — not the local box."""
     from train_net import Trainer
 
@@ -200,26 +265,35 @@ def run_probe(cfg, iters):
     mem("after build")
     assert any(isinstance(h, d2hooks.BestCheckpointer) for h in trainer._hooks), \
         "FAIL: BestCheckpointer not registered"
+    csv_path = os.path.join(cfg.OUTPUT_DIR, "probe_trace.csv")
+    trainer.register_hooks([CrashSafeLossLogger(csv_path)])
     trainer.resume_or_load(resume=False)
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     print(f"\n[RUN] {iters} iters full-res (batch={cfg.SOLVER.IMS_PER_BATCH}, "
           f"img={cfg.INPUT.IMAGE_SIZE}px, eval every {cfg.TEST.EVAL_PERIOD}) — NOT the full run")
-    trainer.train()
+    print(f"  crash-safe trace -> {csv_path}")
+    crashed = None
+    try:
+        trainer.train()
+    except Exception as e:  # OOM at eval, NaN, etc. — the CSV already holds the answer
+        crashed = e
+        print(f"\n[CRASH] {type(e).__name__}: {str(e)[:300]}")
+        print("  -> the trace CSV was fsync'd every step; box-init verdict below is from data up to the crash.")
+
     mem("after run")
     if torch.cuda.is_available():
-        print(f"\n[RESULT] peak VRAM (max_memory_allocated): {torch.cuda.max_memory_allocated()/1e9:.2f} GB")
+        print(f"[RESULT] peak VRAM (max_memory_allocated): {torch.cuda.max_memory_allocated()/1e9:.2f} GB")
+    summarize_box_init(csv_path)
     try:
         aps = [(it, v) for v, it in trainer.storage.history("bbox/AP").values()]
+        if aps:
+            print("  bbox/AP at evals:", ", ".join(f"iter{it}={v:.2f}" for it, v in aps))
     except Exception:
-        aps = []
-    if aps:
-        print("  bbox/AP at evals:", ", ".join(f"iter{it}={v:.2f}" for it, v in aps))
-        climbing = len(aps) < 2 or aps[-1][1] >= aps[0][1]
-        print("  box-init verdict:", "CLIMBING / OK" if climbing
-              else "NOT climbing — suspect box-init saturation (fallback INITIALIZE_BOX_TYPE='no')")
-    else:
-        print("  (no bbox/AP history — increase --iters so >=1 eval runs)")
+        pass
+    if crashed is not None:
+        print("\n[NOTE] re-raising the crash so the failure is visible; the answer above is still valid.")
+        raise crashed
 
 
 def main():
@@ -227,7 +301,8 @@ def main():
     ap.add_argument("--mode", choices=["local", "probe"], required=True)
     ap.add_argument("--config-file", default=DEFAULT_CONFIG)
     ap.add_argument("--weights", default=DEFAULT_WEIGHTS)
-    ap.add_argument("--iters", type=int, default=None, help="iters (default: local=3, probe=100)")
+    ap.add_argument("--iters", type=int, default=None, help="iters (default: local=3, probe=2000)")
+    ap.add_argument("--eval-period", type=int, default=500, help="probe: eval every N iters (default 500)")
     ap.add_argument("--image-size", type=int, default=None, help="INPUT.IMAGE_SIZE (default: local=128, probe=1024)")
     ap.add_argument("--batch", type=int, default=None, help="IMS_PER_BATCH (default: local=1, probe=4)")
     ap.add_argument("--build-only", action="store_true", help="local: build+load only, no train steps")
@@ -237,7 +312,7 @@ def main():
 
     start_rss_watchdog(args.max_rss_gb)
 
-    iters = args.iters if args.iters is not None else (3 if args.mode == "local" else 100)
+    iters = args.iters if args.iters is not None else (3 if args.mode == "local" else 2000)
 
     if args.mode == "local":
         img = args.image_size if args.image_size is not None else 128
@@ -260,8 +335,8 @@ def main():
             "SOLVER.IMS_PER_BATCH", str(batch),
             "INPUT.IMAGE_SIZE", str(img),
             "SOLVER.MAX_ITER", str(iters),
-            "TEST.EVAL_PERIOD", str(max(1, iters // 2)),
-            "SOLVER.CHECKPOINT_PERIOD", str(10 ** 9),
+            "TEST.EVAL_PERIOD", str(args.eval_period),
+            "SOLVER.CHECKPOINT_PERIOD", str(10 ** 9),  # no periodic checkpoints during the probe
             "OUTPUT_DIR", out,
         ]
 

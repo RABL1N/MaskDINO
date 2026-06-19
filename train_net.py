@@ -148,14 +148,23 @@ class Trainer(DefaultTrainer):
     def build_hooks(self):
         """Standard DefaultTrainer hooks + a BestCheckpointer that mirrors DINO's
         auto-save-best behaviour: it saves `model_best.pth` whenever the COCO box AP
-        (`bbox/AP`, mode max) improves at an eval step. The periodic checkpointer
-        (SOLVER.CHECKPOINT_PERIOD) is left in place as a safety net.
+        (`bbox/AP`, mode max) improves at an eval step (one file, overwritten — like
+        DINO's checkpoint_best_regular.pth). The periodic checkpointer
+        (SOLVER.CHECKPOINT_PERIOD) is left in place as a safety net, but capped to the
+        last _KEEP_LAST_N periodic checkpoints to protect HPC disk (DINO keeps all
+        ~25 ≈ 14 GB; this keeps ~5 ≈ 2.6 GB + model_best + model_final).
 
-        Inserted at index -1 so it runs AFTER EvalHook (which writes `bbox/AP` into
-        the event storage) but before the final PeriodicWriter.
+        BestCheckpointer is inserted at index -1 so it runs AFTER EvalHook (which
+        writes `bbox/AP` into the event storage) but before the final PeriodicWriter.
         """
+        _KEEP_LAST_N = 5
         hooks_list = super().build_hooks()
         if comm.is_main_process():
+            # Cap periodic checkpoints for disk safety (model_best / model_final
+            # are saved separately and always kept).
+            for h in hooks_list:
+                if isinstance(h, hooks.PeriodicCheckpointer):
+                    h.max_to_keep = _KEEP_LAST_N
             best_ckpt = hooks.BestCheckpointer(
                 self.cfg.TEST.EVAL_PERIOD,
                 self.checkpointer,

@@ -48,7 +48,9 @@ fi
 
 mkdir -p logs
 
-# 100 iters, full config. Add --iters N to change. Does NOT start the full run.
-python tools/smoke_test.py --mode probe --iters 100 \
+# 2000 iters, full config, eval every 500. Per-iter losses + VRAM are written to
+# <OUTPUT_DIR>/probe_trace.csv (fsync'd every step) so the box-init verdict survives
+# an OOM-at-eval crash. Does NOT start the full run.
+python tools/smoke_test.py --mode probe --iters 2000 --eval-period 500 \
     --config-file configs/fungi/maskdino_R50_finetune_fungi_matched.yaml \
     --weights checkpoints/maskdino_r50_50ep_300q_hid1024_3sd1_instance_maskenhanced_mask46.1ap_box51.5ap.pth
