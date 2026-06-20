@@ -31,11 +31,12 @@ MODEL:
   SEM_SEG_HEAD:
     NUM_CLASSES: 1  # single class: fungus
   MaskDINO:
-    # CHANGE 1: object queries 300 -> 900 to match DINO's num_queries=900.
-    NUM_OBJECT_QUERIES: 900
-    # ---- FALLBACK if 900 + AMP does not fit 40 GB: comment the line above and
-    #      uncomment the line below (queries 500 / cap 500). ----
-    # NUM_OBJECT_QUERIES: 500
+    # CHANGE 1: object queries. 900 (= DINO's num_queries) OOM'd on a 40 GB A100
+    # (peaked 31 GB live, died via fragmentation). Settled on 500 = DINO's num_select=500
+    # (its real detection-output budget), est. ~28 GB live → fits 40 GB. Use 900 only on
+    # an 80 GB card.
+    NUM_OBJECT_QUERIES: 500
+    # NUM_OBJECT_QUERIES: 900   # needs an 80 GB card
     #
     # CHANGE 4: re-enable mask-enhanced box initialization (was "no" on this data).
     # HIGH RISK: pre-sigmoid encoder masks previously saturated box regression on
