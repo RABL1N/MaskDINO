@@ -36,6 +36,11 @@ cd $PROJECT_DIR
 module load cuda/12.4
 source .venv/bin/activate
 
+# Reduce fragmentation. The first 40 GB probe OOM'd at only ~31 GB *allocated* but
+# ~37 GB *reserved* (≈15 GB reserved-but-unallocated = fragmentation); expandable
+# segments lets the allocator reclaim that instead of OOM-ing.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 if [ -z "$(find maskdino/modeling/pixel_decoder/ops/build -name 'MultiScaleDeformableAttention*.so' 2>/dev/null)" ]; then
     echo "Compiling CUDA ops..."
     export CUDA_HOME=/appl/cuda/12.4.0
@@ -51,6 +56,10 @@ mkdir -p logs
 # 2000 iters, full config, eval every 500. Per-iter losses + VRAM are written to
 # <OUTPUT_DIR>/probe_trace.csv (fsync'd every step) so the box-init verdict survives
 # an OOM-at-eval crash. Does NOT start the full run.
+#
+# Attempt 1 (this line): 900 queries + expandable_segments. The first OOM was largely
+# fragmentation (31 GB allocated fits 40 GB), so defrag alone may rescue 900 q.
+# Attempt 2 (if it still OOMs): add  --queries 500  to fall back to DINO's num_select=500.
 python tools/smoke_test.py --mode probe --iters 2000 --eval-period 500 \
     --config-file configs/fungi/maskdino_R50_finetune_fungi_matched.yaml \
     --weights checkpoints/maskdino_r50_50ep_300q_hid1024_3sd1_instance_maskenhanced_mask46.1ap_box51.5ap.pth

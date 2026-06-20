@@ -140,8 +140,11 @@ def summarize_box_init(csv_path):
         return
     lb = [(int(r["iter"]), float(r["loss_bbox"])) for r in rows if r.get("loss_bbox")]
     peakmem = max((float(r["max_mem_gb"]) for r in rows if r.get("max_mem_gb")), default=float("nan"))
-    if len(lb) < 5:
-        print(f"  (only {len(lb)} iters logged — too few for a box-init verdict; peak VRAM {peakmem:.2f} GB)")
+    last_iter = lb[-1][0] if lb else -1
+    if len(lb) < 5 or last_iter < 80:
+        print(f"\n[BOX-INIT] INCONCLUSIVE — only reached iter {last_iter} ({len(lb)} pts, peak VRAM "
+              f"{peakmem:.2f} GB). Too early to judge box-init: even a healthy run's loss_bbox is still "
+              f"~2.9 at iter 19 and only falls to ~1.6 by iter 100. Re-run far enough to pass ~iter 200.")
         return
     n = max(5, min(20, len(lb) // 4))
     first = sum(v for _, v in lb[:n]) / n
@@ -303,6 +306,7 @@ def main():
     ap.add_argument("--weights", default=DEFAULT_WEIGHTS)
     ap.add_argument("--iters", type=int, default=None, help="iters (default: local=3, probe=2000)")
     ap.add_argument("--eval-period", type=int, default=500, help="probe: eval every N iters (default 500)")
+    ap.add_argument("--queries", type=int, default=None, help="override NUM_OBJECT_QUERIES (e.g. 500 fallback)")
     ap.add_argument("--image-size", type=int, default=None, help="INPUT.IMAGE_SIZE (default: local=128, probe=1024)")
     ap.add_argument("--batch", type=int, default=None, help="IMS_PER_BATCH (default: local=1, probe=4)")
     ap.add_argument("--build-only", action="store_true", help="local: build+load only, no train steps")
@@ -339,6 +343,9 @@ def main():
             "SOLVER.CHECKPOINT_PERIOD", str(10 ** 9),  # no periodic checkpoints during the probe
             "OUTPUT_DIR", out,
         ]
+
+    if args.queries is not None:
+        overrides += ["MODEL.MaskDINO.NUM_OBJECT_QUERIES", str(args.queries)]
 
     cfg = build_cfg(args.config_file, overrides)
     os.makedirs(cfg.OUTPUT_DIR, exist_ok=True)
